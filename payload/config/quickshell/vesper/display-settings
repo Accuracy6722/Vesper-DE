@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Vesper monitor scaling with an independent, fail-safe confirmation deadline."""
+import contextlib
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+
+NAME = re.compile(r"[A-Za-z0-9._-]{1,80}\Z")
+MODE = re.compile(r"[0-9]{1,5}x[0-9]{1,5}@[0-9]{1,4}(?:\.[0-9]{1,6})?\Z")
+SCALES = ("1", "1.25", "1.5", "1.75", "2", "2.5", "3")
+DEADLINE = 15
+
+
+class DisplayError(Exception):
+    pass
+
+
+def paths():
+    signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    if not NAME.fullmatch(signature):
+        raise DisplayError("Сеанс Hyprland не найден.")
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or "/run/user/" + str(os.getuid()))
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    base = runtime / "vesper-displays"
+    return base, base / signature, config / "vesper" / "displays.tsv"
+
+
+@contextlib.contextmanager
+def locked():
+    base, session, saved = paths()
+    session.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (base / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield session, saved
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix=".vesper-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def read(path, default=""):
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return default
+
+
+def query(*args):
+    try:
+        return subprocess.check_output(
+            ["hyprctl", *args], text=True, timeout=2, stderr=subprocess.STDOUT
+        ).strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise DisplayError("Hyprland не отвечает.") from error
+
+
+def reload():
+    if query("reload").lower() != "ok":
+        raise DisplayError("Hyprland не принял новые настройки.")
+    if query("configerrors"):
+        raise DisplayError("В конфигурации Hyprland есть ошибки.")
+
+
+def monitors():
+    try:
+        data = json.loads(query("-j", "monitors"))
+        if not isinstance(data, list):
+            raise ValueError
+        return [r for r in data if isinstance(r, dict) and not r.get("disabled")]
+    except ValueError as error:
+        raise DisplayError("Не удалось прочитать список экранов.") from error
+
+
+def rows(content):
+    result = {}
+    for line in content.splitlines():
+        p = line.split("\t")
+        if len(p) == 6 and NAME.fullmatch(p[0]) and MODE.fullmatch(p[1]) and p[4] in SCALES:
+            try:
+                assert (float(p[2]) == int(p[2]) and float(p[3]) == int(p[3]) and 0 <= int(p[5]) <= 7)
+            except (AssertionError, ValueError):
+                continue
+            result[p[0]] = tuple(p[1:])
+    return result
+
+
+def pack(entries):
+    return "".join("\t".join((name, *values)) + "\n" for name, values in sorted(entries.items()))
+
+
+def metadata(session):
+    return json.loads(read(session / "pending.json", "null"))
+
+
+def cleanup(session):
+    (session / "preview.tsv").unlink(missing_ok=True)
+    (session / "pending.json").unlink(missing_ok=True)
+
+
+def safe(monitor, outputs):
+    # Don't replace rules for displays whose special settings are not managed here.
+    name = monitor.get("name", "")
+    if not NAME.fullmatch(name) or not monitor.get("dpmsStatus", True):
+        return False
+    if monitor.get("mirrorOf", "none") not in ("", "none") or any(
+        item.get("mirrorOf") == name for item in outputs
+    ):
+        return False
+    return (not monitor.get("vrr") and not monitor.get("hardwareDetails", {}).get("vrrCapable")
+            and monitor.get("colorManagementPreset", "srgb") in ("srgb", "auto")
+            and monitor.get("currentFormat", "XRGB8888") in ("XRGB8888", "ARGB8888")
+            and monitor.get("sdrBrightness", 1) == 1 and monitor.get("sdrSaturation", 1) == 1)
+
+
+def box(m, scale):
+    w, h = m["width"], m["height"]
+    if m.get("transform", 0) in (1, 3, 5, 7):
+        w, h = h, w
+    return m["x"], m["y"], m["x"] + w / scale, m["y"] + h / scale
+
+
+def overlaps(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def choices(m, outputs):
+    if not safe(m, outputs):
+        return []
+    result = []
+    for value in SCALES:
+        scale = float(value)
+        w, h = m["width"] / scale, m["height"] / scale
+        if w < 800 or h < 450 or not (w.is_integer() and h.is_integer()):
+            continue
+        if abs(m["scale"] - scale) > 0.001 and any(
+            x is not m and x.get("mirrorOf", "none") in ("", "none") and
+            overlaps(box(m, scale), box(x, x["scale"])) for x in outputs
+        ):
+            continue
+        result.append(scale)
+    return result
+
+
+def mode(m):
+    # Prefer the exact current mode from Hyprland; the reported refresh can have sub-mHz drift.
+    prefix = f'{m["width"]}x{m["height"]}@'
+    candidates = []
+    for value in m.get("availableModes", ()):
+        item = value.removesuffix("Hz")
+        if MODE.fullmatch(item) and item.startswith(prefix):
+            candidates.append(item)
+    number = lambda item: float(item.rsplit("@", 1)[1])
+    closest = min(candidates, key=lambda a: abs(number(a)-m["refreshRate"]), default=None)
+    if closest and abs(number(closest)-m["refreshRate"]) < .1:
+        return closest
+    raise DisplayError("Текущая частота экрана не совпадает с доступными режимами.")
+
+
+def make_status(session, saved):
+    outputs = monitors()
+    stored = rows(read(saved))
+    pending = metadata(session)
+    return {"ok": True, "monitors": [
+        {"name": o["name"], "description": o.get("description", ""), "width": o["width"],
+         "height": o["height"], "refreshRate": o["refreshRate"], "scale": o["scale"],
+         "choices": choices(o, outputs), "canReset": o["name"] in stored,
+         "savedScale": float(stored[o["name"]][3]) if o["name"] in stored else "auto",
+         "restricted": not safe(o, outputs)}
+        for o in outputs
+    ], "pending": pending}
+
+
+def rollback(session):
+    cleanup(session)
+    reload()
+
+
+def wait_until_applied(m, requested):
+    cutoff = time.monotonic() + 2.5
+    while time.monotonic() < cutoff:
+        actual = next((o for o in monitors() if o["name"] == m["name"]), None)
+        if actual and (requested == "auto" or abs(actual["scale"]-float(requested)) < .01) and (
+            actual["width"], actual["height"], actual.get("transform", 0)
+        ) == (m["width"], m["height"], m.get("transform", 0)) and abs(actual["refreshRate"] - m["refreshRate"]) < .1:
+            return
+        time.sleep(.075)
+    raise DisplayError("Масштаб не применился без изменения режима. Прежние настройки восстановлены.")
+
+
+def preview(session, saved, name, scale):
+    if metadata(session):
+        raise DisplayError("Сначала подтверди или отмени предыдущий масштаб.")
+    outputs = monitors()
+    m = next((r for r in outputs if r["name"] == name), None)
+    if m is None or not safe(m, outputs):
+        raise DisplayError("Этот экран нельзя безопасно перенастроить из Vesper.")
+    stored = rows(read(saved))
+    if scale == "auto":
+        if name not in stored:
+            return
+        del stored[name]
+    elif scale in SCALES and float(scale) in choices(m, outputs):
+        stored[name] = (mode(m), str(m["x"]), str(m["y"]), scale, str(m.get("transform", 0)))
+    else:
+        raise DisplayError("Этот масштаб не подходит к разрешению или расположению экранов.")
+    token = secrets.token_hex(12)
+    until = math.ceil(time.time() + DEADLINE)
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--watch", token, str(until)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        write(session / "pending.json", json.dumps({
+            "token": token, "name": name, "scale": float(scale) if scale != "auto" else "auto",
+            "expiresAt": until * 1000
+        }))
+        write(session / "preview.tsv", str(until) + "\n" + pack(stored))
+        reload()
+        wait_until_applied(m, scale)
+    except Exception:
+        rollback(session)
+        raise
+
+
+def watchdog(token, until):
+    while time.time() < until:
+        time.sleep(min(.25, max(0, until-time.time())))
+    with locked() as (session, _):
+        pending = metadata(session)
+        if pending and pending.get("token") == token:
+            cleanup(session)
+            for _ in range(3):
+                try:
+                    reload()
+                    return
+                except DisplayError:
+                    time.sleep(.35)
+
+
+def run(args):
+    with locked() as (session, saved):
+        pending = metadata(session)
+        if pending and pending["expiresAt"] <= time.time()*1000:
+            rollback(session)
+            pending = None
+        if args == ["status"]:
+            pass
+        elif len(args) == 3 and args[0] == "preview":
+            preview(session, saved, args[1], args[2])
+        elif len(args) == 2 and args[0] in ("confirm", "revert"):
+            if not pending or pending["token"] != args[1]:
+                raise DisplayError("Время подтверждения истекло.")
+            if args[0] == "confirm":
+                previous = read(saved)
+                following = read(session / "preview.tsv").partition("\n")[2]
+                # Reload without the transient rule so an invalid save immediately rolls back.
+                write(saved, following)
+                cleanup(session)
+                try:
+                    reload()
+                except DisplayError:
+                    write(saved, previous)
+                    reload()
+                    raise
+            else:
+                rollback(session)
+        else:
+            raise DisplayError("Неизвестная команда настроек экрана.")
+        return make_status(session, saved)
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) == 4 and sys.argv[1] == "--watch":
+            watchdog(sys.argv[2], int(sys.argv[3]))
+        else:
+            print(json.dumps(run(sys.argv[1:]), ensure_ascii=False))
+    except (DisplayError, ValueError, OSError, KeyError) as error:
+        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
+        sys.exit(1)

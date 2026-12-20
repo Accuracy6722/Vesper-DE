@@ -1,0 +1,9 @@
+[SddmGreeterTheme]
+Name=Vesper
+Description=Dark glass sign-in for Vesper and Hyprland
+Type=sddm-theme
+Version=1.0
+MainScript=Main.qml
+ConfigFile=theme.conf
+Theme-Id=vesper
+QtVersion=6

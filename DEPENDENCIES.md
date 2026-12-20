@@ -1,0 +1,11 @@
+# Runtime dependencies
+
+The release payload is separate from the user's default Hyprland configuration. Add its bin directory to PATH, then use a dedicated session with `start-hyprland -- --config "$XDG_CONFIG_HOME/vesper/hypr/hyprland.lua"`; `XDG_CONFIG_HOME` defaults to `~/.config`. `vesper-start` uses that environment to find the Quickshell profile. No HyprGlass plugin, custom binary or wallpaper is bundled.
+
+- Hyprland with the Lua config API and Wayland global shortcuts; the package version used for development was 0.57.2. Quickshell 0.3.2 with Hyprland, Wayland screencopy, Qt Quick Effects, Networking, BlueZ, Pipewire, UPower, MPRIS, notifications and system tray support. A Quickshell build must match the installed Qt runtime.
+- Arch package names for common requirements: `hyprland quickshell qt6-base qt6-declarative qt6-svg adwaita-icon-theme ttf-ibm-plex xdg-utils xdg-user-dirs xorg-xwayland xdg-desktop-portal-hyprland`.
+- Settings and desktop helpers: `networkmanager bluez python python-gobject pipewire pipewire-pulse wireplumber upower systemd polkit brightnessctl kitty dolphin hyprlock wl-clipboard grim libnotify playerctl util-linux file`. PipeWire must run in the session; NetworkManager and BlueZ must be enabled/managed by the host. `busctl` is part of systemd. `ttf-ibm-plex` may be optional if unavailable, but the intended font is IBM Plex Sans. The compositor opens apps supplied by the system; none are bundled.
+- Wallpaper palette extraction from personally chosen image files: `ffmpeg librsvg`; no images are shipped. Palette changes in this portable profile affect the shell, compositor border and the dedicated lock config, not unrelated settings in the user's GTK, KDE or Kitty configs.
+- Optional Qt 6 SDDM sign-in theme. Install under `/usr/share/sddm/themes/vesper`; configuring it does not require bundling an image.
+- Screenshot features require the corresponding current compositor screencopy protocol in `grim`. The app requests a group of known screenshot modes through Quickshell and copies through `wl-copy` on PATH. Some captured apps can block screencopy.
+- Different distributions may split packages differently. Seeing their name in Vesper is not a guarantee of installation compatibility.

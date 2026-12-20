@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+export PATH="$HOME/.local/bin:$PATH"
+config="$XDG_CONFIG_HOME/vesper/hypr/hyprland.lua"
+if [[ ! -r $config ]]; then
+    printf 'Vesper: missing session config: %s\n' "$config" >&2
+    exit 1
+fi
+# Do not nest sessions accidentally; start from a TTY or select Vesper in a greeter.
+if [[ -n ${WAYLAND_DISPLAY:-} || -n ${DISPLAY:-} ]]; then
+    printf 'Vesper: start this session from a TTY or the login screen.\n' >&2
+    exit 1
+fi
+exec start-hyprland -- --config "$config"

@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Read-only Vesper preflight. Output is an allowlist, not a system dump."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+COMMANDS = ("Hyprland", "hyprctl", "quickshell", "nmcli", "bluetoothctl",
+            "wpctl", "pactl", "sddm", "greetd", "systemctl", "qtpaths6",
+            "hyprlock", "hypridle", "dolphin", "grim", "slurp", "wl-copy",
+            "brightnessctl", "playerctl", "rfkill", "swww", "hyprpaper",
+            "pavucontrol", "upower", "notify-send", "fd", "kitty")
+
+def run(*cmd):
+    if not shutil.which(cmd[0]):
+        return None
+    try:
+        return subprocess.run(cmd, check=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True,
+                              errors="replace", timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+def token(s):
+    return s if isinstance(s, str) and re.fullmatch(r"[a-zA-Z0-9._+-]{1,48}", s) else None
+
+def os_release(path=Path("/etc/os-release")):
+    keep = {}
+    try:
+        for line in path.read_text().splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key in ("ID", "VERSION_ID", "ID_LIKE"):
+                keep[key] = [safe for v in value.strip('"\'').split() if (safe := token(v))]
+    except OSError:
+        pass
+    return keep
+
+def number(v, lower, upper):
+    if type(v) in (int, float) and lower <= v <= upper:
+        return v
+    return None
+
+def display_summary(raw):
+    try:
+        items = json.loads(raw or "null")
+    except ValueError:
+        return None
+    if not isinstance(items, list):
+        return None
+    result = []
+    for m in items:
+        if isinstance(m, dict):
+            result.append(dict(width=number(m.get("width"), 1, 20000),
+                               height=number(m.get("height"), 1, 20000),
+                               refresh_hz=number(m.get("refreshRate"), 1, 2000),
+                               scale=number(m.get("scale"), 0.1, 16),
+                               transform=number(m.get("transform"), 0, 7)))
+    return result
+
+def version(raw):
+    match = re.search(r"(?<![A-Za-z0-9./])v?(\d+\.\d+(?:\.\d+){0,3})(?![A-Za-z0-9./])", raw or "")
+    return match.group(1) if match else None
+
+def gpus(base=Path("/sys/class/drm")):
+    found = []
+    for card in sorted(base.glob("card*")):
+        if not re.fullmatch(r"card\d+", card.name):
+            continue
+        try:
+            dev = card / "device"
+            vendor = (dev / "vendor").read_text().strip().lower()
+            model = (dev / "device").read_text().strip().lower()
+            if not all(re.fullmatch(r"0x[0-9a-f]{4}", x) for x in (vendor, model)):
+                continue
+            driver = token((dev / "driver").resolve(strict=True).name)
+            found.append(dict(vendor={"0x8086": "Intel", "0x10de": "NVIDIA",
+                                      "0x1002": "AMD"}.get(vendor, vendor),
+                              device_id=model, driver=driver))
+        except OSError:
+            continue
+    return found
+
+def service(scope, name):
+    args = ("--user",) if scope == "user" else ()
+    answer = run("systemctl", *args, "is-active", name)
+    # is-active exits nonzero for most inactive states.
+    return True if answer and answer.strip() == "active" else None
+
+def config_flags():
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    directories = ("hypr", "quickshell", "quickshell/vesper", "vesper",
+                   "autostart", "systemd/user", "kdeglobals", "gtk-3.0", "gtk-4.0")
+    return {entry: (base / entry).exists() or (base / entry).is_symlink()
+            for entry in directories}
+
+def main():
+    ver = {"Hyprland": ("Hyprland", "--version"),
+           "quickshell": ("quickshell", "--version"),
+           "Qt": ("qtpaths6", "--qt-version"),
+           "NetworkManager": ("nmcli", "--version"),
+           "BlueZ": ("bluetoothctl", "--version"),
+           "WirePlumber": ("wpctl", "--version"),
+           "PulseAudio client": ("pactl", "--version")}
+    versions = {name: version(run(*cmd)) for name, cmd in ver.items()}
+    for name, arch_pkg, extra in (
+        ("Qt", "qt6-base", ("qmake6", "-query", "QT_VERSION")),
+        ("WirePlumber", "wireplumber", ("wireplumber", "--version")),
+    ):
+        if not versions[name]:
+            versions[name] = (version(run(*extra))
+                              or version(run("pacman", "-Q", arch_pkg)))
+    kind = os.environ.get("XDG_SESSION_TYPE")
+    out = {
+        "os": os_release(),
+        "architecture": token(os.uname().machine),
+        "kernel": version(os.uname().release),
+        "pkg_managers": [x for x in ("pacman", "apt", "dnf", "zypper", "xbps-install") if shutil.which(x)],
+        "versions_detected": versions,
+        "commands_present": {name: bool(shutil.which(name)) for name in COMMANDS},
+        "session_type": kind if kind in ("x11", "wayland", "tty") else None,
+        "hyprland_ipc_available": bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")),
+        "wayland_socket_set": bool(os.environ.get("WAYLAND_DISPLAY")),
+        "displays_from_hyprland": display_summary(run("hyprctl", "-j", "monitors")),
+        "gpus": gpus(),
+        "system_services_active_or_unknown": {s: service("system", s) for s in (
+            "NetworkManager", "bluetooth", "iwd", "systemd-networkd", "display-manager", "sddm", "greetd")},
+        "user_services_active_or_unknown": {s: service("user", s) for s in (
+            "pipewire", "pipewire-pulse", "wireplumber", "pulseaudio", "xdg-desktop-portal")},
+        "existing_config_indicators": config_flags(),
+    }
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+if __name__ == "__main__":
+    main()

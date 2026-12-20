@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+import json, os, re
+from pathlib import Path
+home=Path.home()
+roots=[Path(os.environ.get("XDG_DATA_HOME") or home/".local/share")]
+roots += [Path(p) for p in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":") if p.startswith("/")]
+roots += [home/".local/share/flatpak/exports/share",Path("/var/lib/flatpak/exports/share")]
+icons={}
+sizes=re.compile(r"^(\d+)x(\d+)(?:@(\d+))?$")
+def consider(file, layout, order):
+    if file.suffix.lower() not in (".png",".svg",".xpm"): return
+    try:
+        if not file.is_file(): return
+        url=file.as_uri()
+    except (OSError,ValueError): return
+    m=sizes.match(layout)
+    if m:
+        size=int(m[1])*int(m[3] or 1)
+        quality=(1,size<64,abs(size-96))
+    elif layout=="scalable" and file.suffix==".svg": quality=(0,0,False)
+    else: quality=(2,0,False)
+    rating=(order,*quality,file.suffix==".xpm")
+    if file.stem not in icons or rating<icons[file.stem][0]: icons[file.stem]=(rating,url)
+for order,root in enumerate(dict.fromkeys(roots)):
+    for family in ("icons/hicolor","icons/breeze-dark","icons"):
+        icon_root=root/family
+        for file in icon_root.glob("*"):
+            consider(file,"",order)
+        if family=="icons": continue
+        for size in icon_root.iterdir() if icon_root.is_dir() else ():
+            for category in ("apps","mimetypes"):
+                for file in (size/category).glob("*"):
+                    consider(file,size.name,order)
+    for file in (root/"pixmaps").glob("*"):
+        consider(file,"",order)
+# A legacy per-user icon location remains supported.
+for file in (home/".icons").glob("*"):
+    consider(file,"",0)
+print(json.dumps({key:item[1] for key,item in icons.items()}))

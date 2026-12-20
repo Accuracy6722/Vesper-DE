@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Vesper
+Comment=Vesper desktop session
+Exec=/usr/local/bin/vesper-sddm-session
+Type=Application
+DesktopNames=Hyprland

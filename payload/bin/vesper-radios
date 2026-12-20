@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+import fcntl, json, os, re, subprocess, sys
+from pathlib import Path
+os.environ['LC_ALL']='C'
+def run(*a):
+    return subprocess.check_output(a,text=True,timeout=5,stderr=subprocess.PIPE).strip()
+def adapters():
+    try: tree=run('busctl','--system','--no-pager','--list','tree','org.bluez')
+    except subprocess.CalledProcessError:
+        # With BlueZ stopped, no operational Bluetooth radio is available to this session.
+        return []
+    return re.findall(r'^/org/bluez/hci[0-9]+$',tree,re.M)
+def capture():
+    nm={name:run('nmcli','radio',name) for name in ('wifi','wwan')}
+    if any(n not in ('enabled','disabled') for n in nm.values()): raise RuntimeError('invalid NetworkManager radio state')
+    return {'nm':nm,'bt':{a:run('busctl','--system','get-property','org.bluez',a,'org.bluez.Adapter1','Powered')=='b true' for a in adapters()}}
+def nm(name,on):
+    run('nmcli','radio',name,'on' if on else 'off')
+def bt(a,on):
+    run('busctl','--system','set-property','org.bluez',a,'org.bluez.Adapter1','Powered','b','true' if on else 'false')
+def apply(target):
+    current=capture()
+    # Stop Bluetooth before network; bring network back before Bluetooth if restoring.
+    for a,on in target['bt'].items():
+        if not on and current['bt'].get(a) is True: bt(a,False)
+    for n,value in target['nm'].items():
+        if current['nm'][n]!=value: nm(n,value=='enabled')
+    for a,on in target['bt'].items():
+        if on and current['bt'].get(a) is False: bt(a,True)
+def validate(s):
+    if set(s['nm'])!={'wifi','wwan'} or any(x not in ('enabled','disabled') for x in s['nm'].values()): raise ValueError('invalid radio snapshot')
+    if not isinstance(s['bt'],dict) or any(not re.fullmatch(r'/org/bluez/hci[0-9]+',k) or type(v) is not bool for k,v in s['bt'].items()): raise ValueError('invalid Bluetooth snapshot')
+    return s
+def main():
+    directory=Path(os.environ.get('XDG_STATE_HOME') or (Path.home()/'.local/state'))/'vesper'
+    mode=directory/'airplane.json'
+    if sys.argv[1:] == ['status']:
+        print('on' if mode.is_file() else 'off'); return
+    if sys.argv[1:] != ['toggle']: raise ValueError('usage: status or toggle')
+    directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    with (directory/'airplane.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        active=mode.is_file()
+        current=capture()
+        previous=validate(json.loads(mode.read_text())) if active else current
+        target=previous if active else {
+            'nm':{'wifi':'disabled','wwan':'disabled'},
+            'bt':{adapter:False for adapter in previous['bt']}
+        }
+        try:
+            apply(target)
+            after=capture()
+            if after['nm']!=target['nm'] or any(p in after['bt'] and after['bt'][p]!=v for p,v in target['bt'].items()):
+                raise RuntimeError('radio did not change')
+            if active: mode.unlink()
+            else:
+                temp=mode.with_suffix('.tmp')
+                temp.write_text(json.dumps(previous)); temp.replace(mode)
+        except Exception:
+            try: apply(current)
+            except Exception as rollback: print(f'Could not restore radio state: {rollback}',file=sys.stderr)
+            raise
+        print('off' if active else 'on')
+if __name__=='__main__':
+    try: main()
+    except Exception as e: print(e,file=sys.stderr); sys.exit(1)

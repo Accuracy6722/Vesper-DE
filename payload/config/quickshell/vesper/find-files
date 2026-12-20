@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""A shallow-first, bounded search of visible file names, never file contents."""
+import argparse
+from collections import deque
+import errno
+import json
+import os
+import re
+import signal
+import stat
+import time
+import unicodedata
+
+MAX_ENTRIES = 14000
+MAX_DIRECTORIES = 2400
+MAX_DEPTH = 10
+MAX_TIME = 0.48
+LIMIT = 10
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+PREFERRED = {
+    "documents", "документы", "desktop", "рабочий стол",
+    "downloads", "загрузки", "pictures", "изображения",
+}
+MOUNT_ESCAPE = re.compile(rb"\\([0-7]{3})")
+
+
+class SearchTimeout(Exception):
+    pass
+
+
+def alarm_handler(signum, frame):
+    raise SearchTimeout
+
+
+def key(text):
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def displayable(text):
+    # Avoid handing QML/Linux a lossy pathname it cannot safely open.
+    return not any(0xD800 <= ord(c) <= 0xDFFF for c in text)
+
+
+def mounts_below(root):
+    mounts = set()
+    # These are mount metadata only, not reads of any user document.
+    with open("/proc/self/mountinfo", "rb") as info:
+        for record in info:
+            encoded = record.split(b" ", 5)[4]
+            decoded = MOUNT_ESCAPE.sub(lambda m: bytes([int(m[1], 8)]), encoded)
+            path = os.fsdecode(decoded)
+            if path.startswith(root.rstrip("/") + "/"):
+                mounts.add(path)
+    return mounts
+
+
+def open_dir(root_fd, components, expected_device):
+    fd = os.dup(root_fd)
+    try:
+        for component in components:
+            new_fd = os.open(component, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = new_fd
+            if os.fstat(fd).st_dev != expected_device:
+                raise OSError(errno.EXDEV, "mounted path")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def search(root, query):
+    needle = key(query.strip())
+    if not 2 <= len(needle) <= 128:
+        return [], False
+    tokens = needle.split()
+    if not tokens:
+        return [], False
+    root = os.path.abspath(root)
+    remaining = deque([()])
+    best = []
+    visited = 0
+    partial = False
+    deadline = time.monotonic() + MAX_TIME
+
+    def add(name, components, directory):
+        folded = key(name)
+        stem = os.path.splitext(folded)[0] if not directory else folded
+        if folded == needle:
+            match = 0
+        elif stem == needle:
+            match = 1
+        elif folded.startswith(needle):
+            match = 2
+        elif needle in folded:
+            match = 3
+        elif all(token in folded for token in tokens):
+            match = 4
+        elif len(tokens) > 1 and any(token in folded for token in tokens):
+            full = key(" ".join((*components, name)))
+            if not all(token in full for token in tokens):
+                return
+            match = 5
+        else:
+            return
+        priority = 0 if components and key(components[0]) in PREFERRED else 1
+        path = os.path.join(root, *components, name)
+        ranking = (match, priority, len(components), len(folded), folded, path)
+        item = {
+            "name": name,
+            "path": path,
+            "detail": "~/" + "/".join(components) if components else "~",
+            "kind": "directory" if directory else "file",
+        }
+        if len(best) < LIMIT or ranking < best[-1][0]:
+            best.append((ranking, item))
+            best.sort(key=lambda hit: hit[0])
+            del best[LIMIT:]
+
+    root_fd = None
+    signal.signal(signal.SIGALRM, alarm_handler)
+    signal.setitimer(signal.ITIMER_REAL, MAX_TIME + 0.04)
+    try:
+        root_fd = os.open(root, DIR_FLAGS)
+        root_device = os.fstat(root_fd).st_dev
+        mounted = mounts_below(root)
+        while remaining:
+            if time.monotonic() >= deadline or visited >= MAX_ENTRIES:
+                partial = True
+                break
+            components = remaining.popleft()
+            fd = None
+            try:
+                fd = open_dir(root_fd, components, root_device)
+                # Process siblings breadth-first; preferred home dirs come first
+                # at the first depth without starving the rest of the tree.
+                preferred = []
+                normal = []
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        visited += 1
+                        if visited > MAX_ENTRIES or time.monotonic() >= deadline:
+                            partial = True
+                            break
+                        name = entry.name
+                        if name.startswith(".") or not displayable(name):
+                            continue
+                        sub = (*components, name)
+                        if os.path.join(root, *sub) in mounted:
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                st = entry.stat(follow_symlinks=False)
+                                if st.st_dev != root_device or not stat.S_ISDIR(st.st_mode):
+                                    continue
+                                add(name, components, True)
+                                if len(sub) < MAX_DEPTH and len(remaining) + len(preferred) + len(normal) < MAX_DIRECTORIES:
+                                    group = preferred if not components and key(name) in PREFERRED else normal
+                                    group.append(sub)
+                                else:
+                                    partial = True
+                            elif entry.is_file(follow_symlinks=False):
+                                add(name, components, False)
+                        except OSError:
+                            continue
+                remaining.extend(preferred)
+                remaining.extend(normal)
+                if visited > MAX_ENTRIES or time.monotonic() >= deadline:
+                    break
+            except OSError:
+                continue
+            finally:
+                if fd is not None:
+                    os.close(fd)
+    except (OSError, SearchTimeout):
+        partial = True
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if root_fd is not None:
+            os.close(root_fd)
+    return [hit[1] for hit in best], partial
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", default=os.path.expanduser("~"))
+    parser.add_argument("query")
+    args = parser.parse_args()
+    items, partial = search(args.root, args.query)
+    print(json.dumps({"items": items, "partial": partial}, separators=(",", ":"), ensure_ascii=True))
+
+
+if __name__ == "__main__":
+    main()

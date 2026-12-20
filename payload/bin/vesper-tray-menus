@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+import json,re,subprocess,sys
+from xml.etree import ElementTree
+
+def bus(*args):
+    return subprocess.check_output(["busctl","--user",*args],stderr=subprocess.DEVNULL,text=True,timeout=1.5)
+
+def prop(service,path,interface,key):
+    return json.loads(bus("--json=short","get-property",service,path,interface,key)).get("data")
+
+iface="org.kde.StatusNotifierItem"
+try:
+    registered=prop("org.kde.StatusNotifierWatcher","/StatusNotifierWatcher","org.kde.StatusNotifierWatcher","RegisteredStatusNotifierItems") or []
+except (subprocess.SubprocessError,OSError,ValueError):
+    registered=[]
+ids=set()
+metadata = "--metadata" in sys.argv[1:]
+hints, ambiguous, owners = {}, set(), {}
+if metadata:
+    try:
+        for record in json.loads(bus("--json=short", "list", "--no-pager")):
+            connection = record.get("connection")
+            name = record.get("name", "")
+            if not connection:
+                continue
+            row = owners.setdefault(connection, {"busNames": [], "process": ""})
+            if name == connection:
+                row["process"] = record.get("process") or ""
+            elif not name.startswith(":") and name != "org.freedesktop.DBus":
+                row["busNames"].append(name)
+    except (subprocess.SubprocessError,OSError,ValueError,TypeError):
+        pass
+for entry in registered[:32]:
+    service,sep,rpath=entry.partition("/")
+    path="/"+rpath if sep else "/StatusNotifierItem"
+    if not re.fullmatch(r"[A-Za-z0-9._:-]+",service) or not re.fullmatch(r"/[A-Za-z0-9_/]+",path):
+        continue
+    try:
+        # Legacy AppIndicators expect a menu on the primary click when they omit ItemIsMenu.
+        try:
+            explicit=prop(service,path,iface,"ItemIsMenu")
+        except (subprocess.SubprocessError,OSError,ValueError):
+            explicit=None
+        if explicit is True:
+            menu_only=True
+        elif explicit is None and path.startswith("/org/ayatana/NotificationItem/"):
+            menu_only=True
+        else:
+            try:
+                root=ElementTree.fromstring(bus("--xml-interface","introspect",service,path))
+                i=root.find(f"./interface[@name='{iface}']")
+                menu_only=i is not None and i.find("./method[@name='Activate']") is None
+            except (subprocess.SubprocessError,OSError,ValueError,ElementTree.ParseError):
+                menu_only=False
+        if menu_only or metadata:
+            item=prop(service,path,iface,"Id")
+            if isinstance(item,str) and item:
+                if menu_only:
+                    ids.add(item)
+                if metadata and item not in ambiguous:
+                    owner = owners.get(service)
+                    if owner is None and not service.startswith(":"):
+                        owner = next((v for v in owners.values() if service in v["busNames"]), None)
+                    if owner:
+                        values = owner["busNames"] + ([owner["process"]] if owner["process"] else [])
+                        if item in hints and hints[item] != values:
+                            ambiguous.add(item)
+                            hints.pop(item)
+                        else:
+                            hints[item] = values
+    except (subprocess.SubprocessError,OSError,ValueError):
+        continue
+print(json.dumps({"menuOnly": sorted(ids), "hints": hints} if metadata else sorted(ids)))

@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Generate the Vesper accent from a small local wallpaper sample."""
+import argparse
+import colorsys
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+
+W, H = 64, 40
+FALLBACK = (187, 194, 206)
+START, END = "/* BEGIN VESPER WALLPAPER ACCENT */", "/* END VESPER WALLPAPER ACCENT */"
+
+
+def parse_image(path):
+    if not path or path == "@external":
+        return b""
+    p = Path(path)
+    try:
+        p = p.resolve(strict=True)
+        st = p.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 80 * 1024**2:
+            return b""
+        png = None
+        if p.suffix.lower() == ".svg":
+            if st.st_size > 2 * 1024**2:
+                return b""
+            png = subprocess.run(
+                ["rsvg-convert", "-w", str(W), "-h", str(H), str(p)],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=1.2
+            ).stdout
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-max_alloc", "100663296",
+                   "-threads", "1", "-filter_threads", "1", "-protocol_whitelist", "file,pipe",
+                   "-i", "pipe:0" if png is not None else str(p), "-map", "0:v:0",
+                   "-vf", f"scale={W}:{H}:flags=area", "-frames:v", "1",
+                   "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+        return subprocess.run(command, input=png, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, check=True, timeout=1.8).stdout
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return b""
+
+
+def extract(pixels):
+    if len(pixels) != W * H * 3:
+        return FALLBACK, True
+    hue_count = 36
+    votes = [0.] * hue_count
+    samples = []
+    for i in range(W * H):
+        h, s, v = colorsys.rgb_to_hsv(*(x / 255 for x in pixels[i*3:i*3+3]))
+        if s < .20 or v < .16 or (v > .95 and s < .28):
+            continue
+        x, y = (i % W + .5) / W - .5, (i // W + .5) / H - .5
+        w = (s ** 1.65) * (.48 + .52 * v) * (1 - .18 * (x*x + y*y))
+        j = int(h * hue_count) % hue_count
+        votes[j] += w
+        samples.append((h, s, w, j))
+    total = sum(votes)
+    if total < W * H * .031 or len(samples) < W * H * .10:
+        return FALLBACK, True
+    scored = [sum(votes[(j+k)%hue_count]*factor
+                  for k, factor in [(-2,.28),(-1,.68),(0,1),(1,.68),(2,.28)])
+              for j in range(hue_count)]
+    win = max(range(hue_count), key=scored.__getitem__)
+    if scored[win] < total * .18:
+        return FALLBACK, True
+    chosen = [(h, s, w) for h, s, w, j in samples if min((j-win)%hue_count, (win-j)%hue_count)<=2]
+    strength = sum(w for _,_,w in chosen)
+    hue = math.atan2(sum(math.sin(2*math.pi*h)*w for h,_,w in chosen),
+                     sum(math.cos(2*math.pi*h)*w for h,_,w in chosen)) / (2*math.pi) % 1.
+    saturation = min(.57, max(.37, sum(s*w for _,s,w in chosen)/strength*.70))
+    return tuple(round(c*255) for c in colorsys.hls_to_rgb(hue,.72,saturation)), False
+
+
+def mix(a, b, t):
+    return tuple(round(i*(1-t) + j*t) for i,j in zip(a,b))
+
+
+def rgb(color):
+    return "#"+"".join(f"{n:02x}" for n in color)
+
+
+def triple(color):
+    return ",".join(map(str,color))
+
+
+def cssblock(old, body):
+    pattern = re.compile(r"/\* BEGIN VESPER WALLPAPER ACCENT \*/.*?/\* END VESPER WALLPAPER ACCENT \*/", re.S)
+    code = START+"\n"+body.strip()+"\n"+END
+    return pattern.sub(lambda _: code, old) if pattern.search(old) else old.rstrip()+"\n\n"+code+"\n"
+
+
+def write_atomic(path, data):
+    if path.exists():
+        if path.is_symlink() or not path.is_file():
+            return
+        if path.read_text()==data:
+            return
+        mode=stat.S_IMODE(path.stat().st_mode)
+    else:
+        mode=0o644
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as out:
+        temp=Path(out.name)
+        os.fchmod(out.fileno(),mode)
+        out.write(data)
+    try:
+        os.replace(temp,path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def edit(path, action):
+    if path.is_file() and not path.is_symlink():
+        write_atomic(path,action(path.read_text()))
+
+
+def apply(profile, config, data, wallpaper, accent, neutral):
+    with (profile/"accent.lock").open("a") as handle:
+        fcntl.flock(handle,fcntl.LOCK_EX)
+        def same_wall():
+            marker=profile/"wallpaper-path"
+            current=marker.read_text().strip() if marker.is_file() else ""
+            return wallpaper==current
+        if not same_wall():
+            return
+        ai=rgb(accent)
+        def tint_lock(old):
+            # Change only color keys in existing visual sections. Do not
+            # modify authentication, failure feedback, or the background.
+            sections=re.compile(r"(?m)^(shape|input-field)[ \t]*\{[ \t]*$([\s\S]*?)^\}")
+            def tint(match):
+                section, body=match.groups()
+                recolor={"border_color":"rgba("+ai[1:]+"68)"} if section=="shape" else {
+                    "outer_color":"rgba("+ai[1:]+"82)","check_color":"rgb("+ai[1:]+")"
+                }
+                for name, value in recolor.items():
+                    body=re.sub(r"(?m)^([ \t]*"+name+r"[ \t]*=[ \t]*)rgb[a]?\([0-9a-fA-F]+\)[ \t]*$",
+                                lambda m: m.group(1)+value, body)
+                return section+" {"+body+"}"
+            return sections.sub(tint,old)
+        edit(config/"vesper/hypr/hyprlock.conf",tint_lock)
+        write_atomic(profile/"accent-color",ai[1:]+"\n")
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--apply",action="store_true")
+    parser.add_argument("--config-root",type=Path,default=Path(os.environ.get("XDG_CONFIG_HOME",Path.home()/".config")))
+    parser.add_argument("--data-root",type=Path,default=Path(os.environ.get("XDG_DATA_HOME",Path.home()/".local/share")))
+    parser.add_argument("wallpaper")
+    a=parser.parse_args()
+    accent, neutral=extract(parse_image(a.wallpaper))
+    if a.apply:
+        try:
+            apply(Path(__file__).parent,a.config_root,a.data_root,a.wallpaper,accent,neutral)
+        except OSError as err:
+            print(json.dumps({"color":rgb(accent),"neutral":neutral,"applied":False}))
+            raise SystemExit(2) from err
+    print(json.dumps({"color":rgb(accent),"neutral":neutral,"applied":a.apply}))
+
+
+if __name__=="__main__":
+    main()

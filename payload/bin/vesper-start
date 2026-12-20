@@ -1,0 +1,3 @@
+#!/bin/sh
+set -eu
+exec qs -n -p "${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/vesper"

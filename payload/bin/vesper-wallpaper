@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import os, subprocess, sys
+from urllib.parse import unquote, urlsplit
+p=Path(os.environ.get('XDG_CONFIG_HOME') or Path.home()/'.config')/'quickshell/vesper/wallpaper-path'
+if len(sys.argv)!=2:
+    raise SystemExit("Использование: vesper-wallpaper <путь к картинке> | --external | --default")
+s=sys.argv[1]
+if s=='--external': value='@external'
+elif s=='--default': value=''
+else:
+    u=urlsplit(s)
+    if u.scheme=='file':
+        if u.netloc not in ('','localhost'): raise SystemExit('Нужен локальный файл')
+        s=unquote(u.path)
+    f=Path(s).expanduser().resolve(strict=True)
+    if not f.is_file() or '\n' in str(f): raise SystemExit("Это не подходящий файл")
+    info=subprocess.check_output(['file','--brief','--mime-type','--',str(f)],text=True).strip()
+    if not info.startswith('image/'): raise SystemExit("Выбери изображение")
+    value=str(f)
+temp=p.with_suffix('.next')
+temp.write_text(value+'\n',encoding='utf-8')
+os.replace(temp,p)
+

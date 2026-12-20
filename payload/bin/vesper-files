@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+export QT_STYLE_OVERRIDE=Fusion
+style="${XDG_CONFIG_HOME:-$HOME/.config}/vesper/dolphin/style.qss"
+if [ -r "$style" ]; then
+    exec dolphin -stylesheet "$style" "$@"
+fi
+exec dolphin "$@"
