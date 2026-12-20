@@ -1,64 +1,84 @@
 # Vesper
 
-Vesper — рабочий стол на базе Hyprland и Quickshell. Панель, док, поиск приложений, файлов и окон, миниатюры в Alt+Tab, системный пункт управления и настройки работают в отдельном сеансе. Обои в комплект не входят: стартовый фон однотонный, своё изображение выбирается в настройках.
+**English** · [Русский](README.ru.md)
 
-## Проверка и совместимость
+Vesper is a desktop session built on Hyprland and Quickshell. It includes a top bar, a dock, search for apps, files and open windows, window previews in Alt+Tab, a Control Center, and desktop settings. Vesper starts with a plain background. No wallpapers are bundled; you can choose your own in Settings.
 
-Установка с официальными пакетами Arch Linux x86-64 проверена в чистой QEMU-VM: перезагрузка, запуск из TTY, вход по паролю через SDDM, поиск приложений, настройки, терминал, буфер обмена и удаление. Виртуальная машина не заменяет проверку Wi-Fi, Bluetooth и GPU на конкретном оборудовании.
+## Choose an installation method
 
-На 20 декабря 2026 года официальный Quickshell 0.3.2-1 в Arch собран с Qt 6.12.0, тогда как в репозитории Qt 6.12.1. В проверенных сценариях падений не было, но [Quickshell предупреждает о несовместимости при расхождении версий Qt](https://github.com/quickshell-mirror/quickshell/blob/master/BUILD.md). Для постоянного использования рекомендуем сборку Quickshell под установленную версию Qt. Не откатывайте Qt отдельно от системы. Установщик не заменяет официальный Quickshell локальной сборкой.
+| Your setup | Use |
+| --- | --- |
+| A fresh Arch Linux x86-64 install without an existing Vesper setup | The manual installer below |
+| A machine with an existing desktop or custom configuration | The personalized Dot setup below |
 
-## Два способа установки
+### 1. Manual installation on Arch Linux
 
-### 1. Вручную: чистый Arch Linux
+Start with an up-to-date Arch Linux x86-64 system that already boots, a regular user account, and `sudo` access if you need to install packages. The script does not format disks, reconfigure the bootloader, or overwrite existing files. Run it as your regular user.
 
-Нужны актуальный Arch Linux x86-64, обычная учётная запись и доступ к `sudo` для установки пакетов. Скрипт рассчитан на свежую систему, не на замену уже настроенной среды. Он не форматирует диски, не меняет загрузчик и не затирает существующие файлы.
+Download the source from GitHub or clone it:
 
-Скачай исходники нужного релиза или клонируй этот репозиторий. Из корня:
+```bash
+git clone https://github.com/Accuracy6722/Vesper-DE.git
+cd Vesper-DE
+```
+
+Preview the changes first. If the required packages are already installed and there are no conflicts, run the installer:
 
 ```bash
 ./install.sh --dry-run
 ./install.sh
 ```
 
-Без дополнительных флагов установка требует уже установленных пакетов. Если в отчёте не хватает зависимостей, посмотри напечатанную команду и, если готов к **полному обновлению Arch**, запусти:
+If packages are missing, review the command printed by the dry run. To install them as part of a **full Arch system upgrade**, run:
 
 ```bash
 ./install.sh --system-upgrade
 ```
 
-Скрипт не включает службы автоматически. Например, если на чистой системе ещё нет менеджера сети, можно отдельно включить NetworkManager. Не запускай второй менеджер соединений поверх уже работающего. Для Bluetooth также отдельно нужна служба BlueZ. Документация дистрибутива остаётся источником по драйверам, звуку и службам.
+The installer does not enable services. Wi-Fi controls require a working NetworkManager setup, and Bluetooth controls require BlueZ. Do not start a second network manager if one is already in use.
 
-После установки войди под своим пользователем в текстовую консоль и запусти:
+To start Vesper, log in to a text console (TTY) and run:
 
 ```bash
 ~/.local/bin/vesper-session
 ```
 
-Если используешь SDDM, добавь `--sddm` **при установке**. Появится отдельный сеанс **Vesper**; текущая тема входа, запуск службы и выбор по умолчанию не меняются. Тема Vesper необязательна.
+**Optional: SDDM.** Add `--sddm` at install time: `./install.sh --sddm`, or `./install.sh --system-upgrade --sddm` if you also need packages. On a system already using SDDM, select **Vesper** on the login screen. The installer adds a separate session and installs an optional theme. It does not enable SDDM, switch the current theme, or change the default session.
 
-Удаление:
+**Uninstall:**
 
 ```bash
 ./install.sh --uninstall --dry-run
 ./install.sh --uninstall
 ```
 
-Удаляются только неизменённые файлы этой установки. Пользовательские настройки, изменения в файлах и системные пакеты сохраняются.
+Uninstallation removes only unchanged files managed by the installer. Your settings, files you modified, and system packages are left in place.
 
-### 2. С Dot: персональная установка
+### 2. Personalized setup with Dot
 
-Для уже настроенной системы пользуйся [инструкцией для Dot](docs/install-with-dot.md). Это не запуск ручного установщика. Dot сначала осматривает фактические версии и службы, сохраняет старую сессию, подбирает настройки монитора и интеграцию под компьютер, затем проверяет Vesper отдельно. Fedora, Debian и другие системы не считаются автоматически поддерживаемыми: доступность совместимого Hyprland и Quickshell нужно сверять отдельно.
+This method does **not** run `install.sh`. Connect the target computer to your Dot and send this request:
 
-## Где что находится
+> Set up [Vesper](https://github.com/Accuracy6722/Vesper-DE) on my connected computer, not in the cloud. Follow `docs/install-with-dot.md` and do not run the manual installer. Start with a read-only check of the system, Hyprland, Quickshell, Qt and the current login setup. Preserve my desktop and default login session. Show me the installation and rollback plan before changing anything, then test Vesper in a separate session.
 
-- **Левый верхний значок Vesper** → «Настройки Vesper».
-- **Alt+Tab / Alt+Shift+Tab** — переключение между окнами, в том числе с других столов.
-- **SUPER + Space** — поиск, **SUPER + Enter** — терминал, **SUPER + Q** — закрыть окно. Свои сочетания можно выбрать в настройках.
-- **SUPER + /** — справка, **SUPER + L** — блокировка.
+See the [detailed Dot guide in Russian](docs/install-with-dot.md). Debian, Fedora and other distributions are not automatically supported. Check package availability and version compatibility for each machine.
 
-Внешние пакеты описаны в [зависимостях](DEPENDENCIES.md). Оригинальный код Vesper под [GPL-3.0-or-later](LICENSE); условия для включённых сторонних материалов — в [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+## Shortcuts and settings
 
----
+- **Vesper icon, upper left** → Vesper Settings.
+- **Alt + Tab / Alt + Shift + Tab**: switch windows, including windows on other workspaces.
+- **SUPER + Space**: search. **SUPER + Enter**: terminal. **SUPER + Q**: close the current window.
+- **SUPER + /**: shortcut help. **SUPER + L**: lock the session.
 
-**English:** Vesper is a Hyprland + Quickshell desktop session. The manual installer is for a current clean Arch Linux setup. Use `./install.sh --dry-run` before installing. The [separate Dot route](docs/install-with-dot.md) adapts an existing setup without replacing its working desktop. No wallpaper, proprietary app artwork, or prebuilt third-party binaries are bundled.
+You can change supported shortcuts in Vesper Settings.
+
+## Tested configuration and compatibility
+
+The manual installer was tested on a clean Arch Linux x86-64 QEMU virtual machine using official Arch packages. The test covered installation, reboot, a TTY launch, password login through SDDM, app search, Settings, the terminal, the clipboard, and uninstallation. It did not validate physical Wi-Fi, Bluetooth, or GPU behavior.
+
+**Quickshell and Qt:** On December 20, 2026, Arch's Quickshell 0.3.2-1 was built against Qt 6.12.0, while Arch shipped Qt 6.12.1. No crashes were observed in the scenarios above, but [Quickshell upstream warns that a Qt version mismatch can cause crashes](https://github.com/quickshell-mirror/quickshell/blob/master/BUILD.md). For daily use, use a Quickshell build that matches your installed Qt version. Do not downgrade Qt alone. The installer does not replace the official Quickshell package with a local build.
+
+See [Dependencies](DEPENDENCIES.md) for the package list.
+
+## License
+
+Vesper's original code is licensed under [GPL-3.0-or-later](LICENSE). See [Third-party notices](THIRD_PARTY_NOTICES.md) for the terms of included third-party material.
